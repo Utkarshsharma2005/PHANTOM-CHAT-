@@ -101,8 +101,12 @@ export function HomeView({ onCreateRoom, onJoinRoom, autoJoinLink }: HomeViewPro
             } catch {
                 toast.info('Room created. Use Copy invite in the room to share the private link.');
             }
-        } catch {
-            toast.error('The room could not be created. Please try again.');
+        } catch (error) {
+            toast.error(error instanceof Error && error.message === 'ROOM_CREATE_RATE_LIMITED'
+                ? 'Too many rooms were created from this connection. Wait a few seconds and try again.'
+                : error instanceof Error && error.message === 'CHAT_SERVICE_UNAVAILABLE'
+                    ? 'The chat service is offline or unreachable. Your room was not created.'
+                    : 'The room could not be created. Please try again.');
         } finally {
             setIsSubmitting(false);
         }
@@ -141,11 +145,16 @@ export function HomeView({ onCreateRoom, onJoinRoom, autoJoinLink }: HomeViewPro
             await onJoinRoom(roomId, key, displayName, expiresAt, '', joinCode.trim().toUpperCase());
             window.history.replaceState({}, '', `/?room=${roomId}`);
         } catch (error) {
-            toast.error(error instanceof Error && error.message === 'INVALID_CODE'
-                ? 'That room code is incorrect.'
-                : error instanceof Error && error.message === 'ROOM_EXPIRED'
+            const code = error instanceof Error ? error.message : '';
+            toast.error(code === 'INVALID_CODE'
+                ? 'That room code is incorrect. Check the six-character code with the room creator.'
+                : code === 'ROOM_EXPIRED'
                     ? 'This invite has expired. Ask the host to create a new room.'
-                    : 'This invite could not be opened or the room service is unavailable.');
+                    : code === 'JOIN_RATE_LIMITED'
+                        ? 'Too many join attempts. Wait a few seconds and try again.'
+                        : code === 'CHAT_SERVICE_UNAVAILABLE'
+                            ? 'The chat service is offline or unreachable. Try again when it is available.'
+                            : 'This invite could not be opened. Check that it is complete and belongs to this website.');
         } finally {
             setIsSubmitting(false);
         }
