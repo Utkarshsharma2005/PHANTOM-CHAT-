@@ -50,6 +50,16 @@ export function generateRoomId(): string {
     return window.crypto.randomUUID();
 }
 
+export function generateJoinCode(): string {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    return Array.from(window.crypto.getRandomValues(new Uint8Array(6)), byte => alphabet[byte & 31]).join('');
+}
+
+export function messageAdditionalData(roomId: string, id: string, sender: string, timestamp: number, replyTo?: string): string {
+    const base = `${roomId}:${id}:${sender}:${timestamp}`;
+    return replyTo ? `${base}:reply:${replyTo}` : base;
+}
+
 export async function encryptMessage(
     message: string,
     key: CryptoKey,
@@ -99,6 +109,28 @@ export async function decryptMessage(
 
     const decoder = new TextDecoder();
     return decoder.decode(decrypted);
+}
+
+export async function encryptRoomFile(file: File, key: CryptoKey, additionalData: string): Promise<{ ciphertext: string; iv: string }> {
+    const iv = window.crypto.getRandomValues(new Uint8Array(12));
+    const encrypted = await window.crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(new TextEncoder().encode(additionalData)) },
+        key,
+        toArrayBuffer(new Uint8Array(await file.arrayBuffer())),
+    );
+    return { ciphertext: bufferToBase64(encrypted), iv: bufferToBase64(iv) };
+}
+
+export async function decryptRoomFile(ciphertext: string, iv: string, key: CryptoKey, additionalData: string, mimeType: string): Promise<Blob> {
+    const decodedIv = base64ToBuffer(iv);
+    const decodedCiphertext = base64ToBuffer(ciphertext);
+    if (decodedIv.byteLength !== 12 || decodedCiphertext.byteLength < 16) throw new Error('Invalid encrypted file envelope');
+    const decrypted = await window.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: toArrayBuffer(decodedIv), additionalData: toArrayBuffer(new TextEncoder().encode(additionalData)) },
+        key,
+        toArrayBuffer(decodedCiphertext),
+    );
+    return new Blob([decrypted], { type: mimeType || 'application/octet-stream' });
 }
 
 function bufferToBase64(buffer: ArrayBuffer | Uint8Array): string {
