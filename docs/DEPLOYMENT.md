@@ -7,6 +7,8 @@
 3. Run `npm run dev`. It starts the Next.js frontend and WebSocket/API server together.
 4. Run `npm run lint`, `npm run build`, and `npm test` before submitting changes.
 
+The default local ports are 5173 (web) and 4000 (API/WebSocket). If another process already uses either port, stop that process or set `WEB_PORT` and/or `CHAT_API_PORT`; the dev launcher passes the selected API URL to the frontend. Use the same browser origin for room creation and joining. A `localhost` invite is only valid on the machine running the services; use the deployed public domain for outside guests.
+
 The frontend uses `NEXT_PUBLIC_API_URL`; it derives `ws://` or `wss://` for the socket by changing the URL scheme. Set `NEXT_PUBLIC_WS_URL` only when the WebSocket endpoint has a different host. Next.js generates a per-response CSP nonce in `proxy.ts`; local development explicitly allows the localhost HTTP and WebSocket API origins, while production allows the configured API/socket origins. Verify both origins in the deployed `connect-src` policy when diagnosing blocked connections.
 
 ## Vercel frontend

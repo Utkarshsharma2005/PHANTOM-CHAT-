@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment } from 'react';
 import type { ChangeEvent } from 'react';
 import {
     Clock3,
@@ -9,14 +10,11 @@ import {
     LogOut,
     MessageCircle,
     Paperclip,
-    Phone,
-    Pin,
     Search,
     Send,
     Settings,
     Smile,
     Users,
-    Video,
     Wifi,
     WifiOff,
 } from 'lucide-react';
@@ -28,6 +26,7 @@ import type { Message, RoomAction } from '../types/chat';
 import { decryptMessage, decryptRoomFile, encryptMessage, encryptRoomFile, generateJoinCode, messageAdditionalData } from '../lib/crypto';
 import { backendConfigured, downloadRoomFile, loadRoomMessages, openRoomSocket, rotateRoomCode, updateRoomName, uploadRoomFile, type ConnectionState, type HistoryCursor, type RoomFile } from '../lib/realtime';
 import { loadSession, saveSession } from '../lib/sessionStore';
+import { MAX_SOCKET_BUFFERED_BYTES, MESSAGE_SEND_INTERVAL_MS, messageRetryDelay, nextQueuedMessage } from '../lib/messageDelivery';
 import { toast } from 'sonner';
 
 interface ChatRoomProps {
@@ -46,6 +45,22 @@ interface RoomParticipant { id: string; name: string; lastSeen: number; }
 
 const queueKey = (roomId: string) => `phantom_outbox_${roomId}`;
 const MAX_PENDING_MESSAGES = 200;
+const MAX_RECOVERY_PAGES = 100;
+
+function sameLocalDay(leftTimestamp: number, rightTimestamp: number) {
+    const left = new Date(leftTimestamp);
+    const right = new Date(rightTimestamp);
+    return left.getFullYear() === right.getFullYear()
+        && left.getMonth() === right.getMonth()
+        && left.getDate() === right.getDate();
+}
+
+function messageDateLabel(timestamp: number) {
+    const date = new Date(timestamp);
+    const now = new Date();
+    if (sameLocalDay(timestamp, now.getTime())) return 'Today';
+    return new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium' }).format(date);
+}
 
 function readQueue(roomId: string): Message[] {
     try {
@@ -88,6 +103,7 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
     const [isUploadingFile, setIsUploadingFile] = useState(false);
     const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
     const [presenceNotice, setPresenceNotice] = useState('');
+    const [connectionMessage, setConnectionMessage] = useState('');
     const [connection, setConnection] = useState<ConnectionState>(backendConfigured ? 'connecting' : 'offline');
     const [isSending, setIsSending] = useState(false);
     const [roomUnavailable, setRoomUnavailable] = useState(false);
@@ -100,21 +116,26 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
     const atBottomRef = useRef(true);
     const scrollAnchorRef = useRef<{ height: number; top: number } | null>(null);
     const socketRef = useRef<WebSocket | null>(null);
+    const roomSocketReadyRef = useRef(false);
     const retryRef = useRef<number | undefined>(undefined);
     const retryCountRef = useRef(0);
+    const stableConnectionRef = useRef<number | undefined>(undefined);
+    const connectTimeoutRef = useRef<number | undefined>(undefined);
+    const sendTimerRef = useRef<number | undefined>(undefined);
+    const acknowledgementTimerRef = useRef<number | undefined>(undefined);
+    const inFlightMessageRef = useRef<string | null>(null);
+    const retryAttemptsRef = useRef(new Map<string, number>());
+    const lastMessageSendAtRef = useRef(0);
+    const hasCompletedInitialSyncRef = useRef(false);
     const unavailableRef = useRef(false);
     const queueRef = useRef<Message[]>(readQueue(roomId));
+    const knownMessageIdsRef = useRef(new Set(queueRef.current.map(message => message.id)));
     const { formattedTime, isExpired, timeLeft } = useCountdown(expiresAt);
 
     useEffect(() => {
         setCurrentRoomName(roomName);
         setEditedRoomName(roomName);
     }, [roomName]);
-
-    const todayLabel = useMemo(
-        () => new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }).format(new Date()),
-        [],
-    );
 
     const filteredMessages = useMemo(() => {
         const query = searchValue.trim().toLocaleLowerCase();
@@ -137,7 +158,9 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
         return () => window.removeEventListener('keydown', handleShortcut);
     }, []);
 
-    const memberCount = participants.length;
+    const participantsAvailable = connection === 'connected' && !roomUnavailable;
+    const visibleParticipants = participantsAvailable ? participants : [];
+    const memberCount = visibleParticipants.length;
 
     const lastMessage = messages.at(-1);
     const lastMessageTime = lastMessage
@@ -149,6 +172,7 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
     }, [roomId]);
 
     const addMessage = useCallback(async (message: Message) => {
+        knownMessageIdsRef.current.add(message.id);
         try {
             const aad = messageAdditionalData(roomId, message.id, message.sender, message.timestamp, message.replyTo);
             const decryptedContent = await decryptMessage(message.ciphertext, message.iv, cryptoKey, aad);
@@ -164,12 +188,36 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
 
     const sendQueued = useCallback(() => {
         const socket = socketRef.current;
-        if (!socket || socket.readyState !== WebSocket.OPEN) return;
-        for (const message of queueRef.current) {
+        if (!socket || socket.readyState !== WebSocket.OPEN || !roomSocketReadyRef.current || sendTimerRef.current !== undefined) return;
+        const message = nextQueuedMessage(queueRef.current, inFlightMessageRef.current);
+        if (!message) return;
+        const waitForPacing = Math.max(0, MESSAGE_SEND_INTERVAL_MS - (Date.now() - lastMessageSendAtRef.current));
+        const waitForBuffer = socket.bufferedAmount > MAX_SOCKET_BUFFERED_BYTES ? 250 : 0;
+        const wait = Math.max(waitForPacing, waitForBuffer);
+        if (wait > 0) {
+            sendTimerRef.current = window.setTimeout(() => {
+                sendTimerRef.current = undefined;
+                sendQueued();
+            }, wait);
+            return;
+        }
+        try {
             socket.send(JSON.stringify({ type: 'send', message: {
                 id: message.id, ciphertext: message.ciphertext, iv: message.iv,
                 sender: message.sender, timestamp: message.timestamp, ...(message.replyTo ? { replyTo: message.replyTo } : {}),
             } }));
+            lastMessageSendAtRef.current = Date.now();
+            inFlightMessageRef.current = message.id;
+            const attempt = retryAttemptsRef.current.get(message.id) ?? 0;
+            retryAttemptsRef.current.set(message.id, attempt + 1);
+            acknowledgementTimerRef.current = window.setTimeout(() => {
+                acknowledgementTimerRef.current = undefined;
+                if (inFlightMessageRef.current !== message.id) return;
+                inFlightMessageRef.current = null;
+                sendQueued();
+            }, messageRetryDelay(attempt));
+        } catch {
+            socket.close();
         }
     }, []);
 
@@ -274,39 +322,67 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
             for (const message of queueRef.current) void addMessage(message);
             return () => { stopped = true; };
         }
-        const refreshHistory = () => {
-            void loadRoomMessages(roomId, expiresAt, capability).then(page => {
-                if (stopped) return;
-                historyCursorRef.current = page.nextCursor;
-                for (const message of page.messages) void addMessage(message);
-            }).catch(error => {
+        const refreshHistory = async () => {
+            let cursor: HistoryCursor | undefined;
+            let pages = 0;
+            let foundKnownMessage = false;
+            const isInitialSync = !hasCompletedInitialSyncRef.current;
+            try {
+                do {
+                    const page = await loadRoomMessages(roomId, expiresAt, capability, cursor);
+                    if (stopped) return;
+                    foundKnownMessage = page.messages.some(message => knownMessageIdsRef.current.has(message.id));
+                    historyCursorRef.current = page.nextCursor;
+                    for (const message of page.messages) void addMessage(message);
+                    cursor = page.nextCursor ?? undefined;
+                    pages += 1;
+                } while (cursor && !foundKnownMessage && !isInitialSync && pages < MAX_RECOVERY_PAGES);
+                hasCompletedInitialSyncRef.current = true;
+            } catch (error) {
                 if (stopped) return;
                 if (error instanceof Error && error.message === 'ROOM_EXPIRED') {
                     markRoomUnavailable();
                 } else {
                     toast.error('Message history could not be restored. Pending messages remain saved on this device.');
                 }
-            });
+            }
         };
         const connect = () => {
             if (stopped || unavailableRef.current) return;
+            if (retryRef.current !== undefined) {
+                window.clearTimeout(retryRef.current);
+                retryRef.current = undefined;
+            }
             setConnection(retryCountRef.current ? 'reconnecting' : 'connecting');
             const socket = openRoomSocket(roomId, expiresAt, capability);
             socketRef.current = socket;
+            roomSocketReadyRef.current = false;
+            connectTimeoutRef.current = window.setTimeout(() => {
+                if (socketRef.current === socket && socket.readyState === WebSocket.CONNECTING) socket.close();
+            }, 15_000);
             socket.onopen = () => {
                 if (stopped) return socket.close();
-                retryCountRef.current = 0;
+                if (connectTimeoutRef.current !== undefined) window.clearTimeout(connectTimeoutRef.current);
+                connectTimeoutRef.current = undefined;
+                setConnectionMessage('');
                 setConnection('connected');
+                if (stableConnectionRef.current !== undefined) window.clearTimeout(stableConnectionRef.current);
+                stableConnectionRef.current = window.setTimeout(() => {
+                    retryCountRef.current = 0;
+                    stableConnectionRef.current = undefined;
+                }, 30_000);
             };
             socket.onmessage = event => {
                 try {
-                    const packet = JSON.parse(String(event.data)) as { type: string; message?: Message; action?: RoomAction; actions?: RoomAction[]; files?: RoomFile[]; file?: RoomFile; members?: RoomParticipant[]; member?: RoomParticipant; event?: string; name?: string; id?: string; code?: string; mimeType?: string; size?: number; sender?: string; timestamp?: number };
+                    const packet = JSON.parse(String(event.data)) as { type: string; message?: Message; action?: RoomAction; actions?: RoomAction[]; files?: RoomFile[]; file?: RoomFile; members?: RoomParticipant[]; member?: RoomParticipant; event?: string; name?: string; id?: string; code?: string; mimeType?: string; size?: number; sender?: string; timestamp?: number; retryAfterMs?: number };
                     if (packet.type === 'ready') {
+                        roomSocketReadyRef.current = true;
                         setRoomActions(packet.actions ?? []);
                         setSharedFiles(packet.files ?? []);
                         socket.send(JSON.stringify({ type: 'hello', name: nickname }));
-                        sendQueued();
-                        refreshHistory();
+                        void refreshHistory().finally(() => {
+                            if (!stopped && !unavailableRef.current && socketRef.current === socket) sendQueued();
+                        });
                     }
                     if (packet.type === 'file' && packet.id && packet.name && packet.mimeType && packet.size && packet.sender && packet.timestamp) {
                         const incomingFile: RoomFile = packet.file ?? { id: packet.id, name: packet.name, mimeType: packet.mimeType, size: packet.size, sender: packet.sender, timestamp: packet.timestamp };
@@ -337,14 +413,43 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                         }), receivedAction]);
                     }
                     if (packet.type === 'ack' && packet.id) {
+                        if (inFlightMessageRef.current === packet.id) {
+                            inFlightMessageRef.current = null;
+                            if (acknowledgementTimerRef.current !== undefined) window.clearTimeout(acknowledgementTimerRef.current);
+                            acknowledgementTimerRef.current = undefined;
+                        }
+                        retryAttemptsRef.current.delete(packet.id);
                         queueRef.current = queueRef.current.filter(item => item.id !== packet.id);
                         try { saveQueue(roomId, queueRef.current); } catch { /* The server acknowledged delivery. */ }
+                        sendQueued();
                     }
-                    if (packet.type === 'error' && packet.code === 'rate_limited') toast.error('You are sending messages too quickly.');
+                    if (packet.type === 'error' && packet.code === 'rate_limited') {
+                        if (packet.id && packet.id === inFlightMessageRef.current) {
+                            inFlightMessageRef.current = null;
+                            if (acknowledgementTimerRef.current !== undefined) window.clearTimeout(acknowledgementTimerRef.current);
+                            acknowledgementTimerRef.current = undefined;
+                            if (sendTimerRef.current !== undefined) window.clearTimeout(sendTimerRef.current);
+                            sendTimerRef.current = window.setTimeout(() => {
+                                sendTimerRef.current = undefined;
+                                sendQueued();
+                            }, Math.max(1_000, packet.retryAfterMs ?? 10_000));
+                            toast.error('Messages are temporarily rate limited. They will retry automatically.');
+                        } else if (!packet.id) toast.error('You are performing actions too quickly. Wait a few seconds and retry.');
+                    }
                 } catch { /* Ignore invalid frames; server payloads are untrusted. */ }
             };
             socket.onclose = event => {
                 if (socketRef.current === socket) socketRef.current = null;
+                roomSocketReadyRef.current = false;
+                if (connectTimeoutRef.current !== undefined) window.clearTimeout(connectTimeoutRef.current);
+                connectTimeoutRef.current = undefined;
+                if (stableConnectionRef.current !== undefined) window.clearTimeout(stableConnectionRef.current);
+                stableConnectionRef.current = undefined;
+                if (acknowledgementTimerRef.current !== undefined) window.clearTimeout(acknowledgementTimerRef.current);
+                acknowledgementTimerRef.current = undefined;
+                inFlightMessageRef.current = null;
+                if (sendTimerRef.current !== undefined) window.clearTimeout(sendTimerRef.current);
+                sendTimerRef.current = undefined;
                 setParticipants([]);
                 if (stopped || unavailableRef.current) return;
                 if (event.code === 1008 && event.reason === 'room expired') {
@@ -353,6 +458,11 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                 }
                 retryCountRef.current += 1;
                 setConnection(navigator.onLine ? 'reconnecting' : 'offline');
+                setConnectionMessage(navigator.onLine
+                    ? event.code === 1006 || event.code === 1011
+                        ? 'The chat server is unreachable or restarting. Check the server address and service health; Phantom will retry.'
+                        : 'The connection was interrupted. Phantom will retry automatically.'
+                    : 'Your device is offline. Phantom will reconnect when the network returns.');
                 const delay = Math.min(30_000, 500 * 2 ** Math.min(retryCountRef.current, 6)) * (0.8 + Math.random() * 0.4);
                 retryRef.current = window.setTimeout(connect, delay);
             };
@@ -370,6 +480,10 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
             stopped = true;
             window.removeEventListener('online', online);
             if (retryRef.current) window.clearTimeout(retryRef.current);
+            if (connectTimeoutRef.current !== undefined) window.clearTimeout(connectTimeoutRef.current);
+            if (stableConnectionRef.current !== undefined) window.clearTimeout(stableConnectionRef.current);
+            if (sendTimerRef.current !== undefined) window.clearTimeout(sendTimerRef.current);
+            if (acknowledgementTimerRef.current !== undefined) window.clearTimeout(acknowledgementTimerRef.current);
             socketRef.current?.close(1000, 'leaving room');
         };
     }, [addMessage, capability, expiresAt, markRoomUnavailable, nickname, roomId, sendQueued]);
@@ -411,6 +525,7 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
             const nextQueue = [...queueRef.current, message];
             saveQueue(roomId, nextQueue);
             queueRef.current = nextQueue;
+            knownMessageIdsRef.current.add(message.id);
             setMessages(previous => [...previous, message]);
             setInputValue('');
             setReplyingTo(null);
@@ -571,6 +686,17 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                 : connection === 'reconnecting'
                     ? 'Reconnecting…'
                     : 'Connecting…';
+    const presenceText = participantsAvailable
+        ? `${memberCount} online`
+        : 'Presence unavailable';
+    const toggleSettings = () => {
+        setShowSettings(value => !value);
+        if (window.matchMedia('(max-width: 760px)').matches) setMobileTab('members');
+    };
+    const closeSettings = () => {
+        setShowSettings(false);
+        if (window.matchMedia('(max-width: 760px)').matches) setMobileTab('chat');
+    };
 
     const pinnedMessages = roomActions.filter(action => action.kind === 'pin' && action.active)
         .map(action => messages.find(message => message.id === action.messageId))
@@ -592,8 +718,9 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                             value={searchValue}
                             onChange={event => setSearchValue(event.target.value)}
                             onKeyDown={event => { if (event.key === 'Enter') void searchOlderHistory(); }}
-                            placeholder="Search messages"
-                            aria-label="Search loaded messages"
+                            placeholder="Search this room"
+                            aria-label="Search messages in this room; press Enter to search older history"
+                            aria-keyshortcuts="Meta+K Control+K"
                         />
                         <kbd>⌘K</kbd>
                     </label>
@@ -612,8 +739,6 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                         </div>
                         <div className="room-note">Room {roomId.slice(0, 8)}</div>
 
-                        <div className="sidebar-label dm-label">Direct messages</div>
-                        <div className="empty-sidebar-state">No direct messages yet.</div>
                     </div>
 
                     <div className="sidebar-bottom">
@@ -621,14 +746,8 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                             <div className="user-avatar">{nickname.slice(0, 1).toUpperCase()}</div>
                             <div className="user-meta">
                                 <strong>{nickname}</strong>
-                                <span>{statusText}</span>
+                                <span className={connection === 'connected' && !roomUnavailable ? 'status-connected' : ''}>{statusText}</span>
                             </div>
-                            <button type="button" title="Copy invite" onClick={() => void copyInvite()} className="icon-button" aria-label="Copy room invite">
-                                <Copy size={17} />
-                            </button>
-                            <button type="button" title="Room settings" onClick={() => setShowSettings(value => !value)} className="icon-button" aria-label="Open room settings" aria-expanded={showSettings}>
-                                <Settings size={17} />
-                            </button>
                         </div>
                     </div>
                 </aside>
@@ -640,7 +759,7 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                             <strong>{currentRoomName}</strong>
                             <span className="topbar-divider" />
                             <Users size={15} aria-hidden="true" />
-                            <span>{memberCount} known</span>
+                                <span className={connection === 'connected' && !roomUnavailable ? 'presence-online' : ''}>{presenceText}</span>
                         </div>
                         <div className="chat-actions">
                             <div className={`connection-pill ${roomUnavailable ? 'offline' : connection}`} role="status">
@@ -648,19 +767,13 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                                 <span>{statusText}</span>
                             </div>
                             <CountdownTimer formattedTime={formattedTime} isExpired={isExpired} timeLeft={timeLeft} />
-                            <button type="button" title="Start voice call" onClick={() => toast.info('Voice calling is coming soon.')} className="icon-button header-action" aria-label="Start voice call">
-                                <Phone size={17} />
-                            </button>
-                            <button type="button" title="Start video call" onClick={() => toast.info('Video calling is coming soon.')} className="icon-button header-action" aria-label="Start video call">
-                                <Video size={17} />
-                            </button>
-                            <button type="button" title="Pinned messages" onClick={() => pinnedMessages[0] && document.getElementById(`message-${pinnedMessages[0].id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })} className="icon-button header-action" aria-label={`View ${pinnedMessages.length} pinned messages`}>
-                                <Pin size={17} />
-                            </button>
                             <button type="button" title="Copy the private invite link" onClick={() => void copyInvite()} className="copy-invite-action">
                                 <Copy size={14} /><span>Copy invite</span>
                             </button>
-                            <button type="button" aria-label="Leave room" onClick={onLeave} className="icon-button leave-button">
+                            <button type="button" title="Room settings" onClick={toggleSettings} className="icon-button header-action" aria-label="Open room settings" aria-expanded={showSettings} aria-controls="room-settings-panel">
+                                <Settings size={17} />
+                            </button>
+                            <button type="button" title="Leave this room" aria-label="Leave this room" onClick={onLeave} className="icon-button leave-button">
                                 <LogOut size={18} />
                             </button>
                         </div>
@@ -679,16 +792,17 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                                 {messages.length === 0 && (
                                     <div className="channel-intro">
                                         <div className="intro-icon"><LockKeyhole size={23} /></div>
-                                <h1>{currentRoomName}</h1>
-                                        <p>Messages you send here are encrypted in your browser before they are sent.</p>
-                                        <p className="invite-reminder">Guests need both the private link and the separate six-character code to join.</p>
-                                        <button type="button" className="inline-invite-button" onClick={() => void copyInvite()}><Copy size={15} />Copy private invite</button>
+                                        <h1>{currentRoomName}</h1>
+                                        <p>Messages are encrypted in your browser before the relay receives them.</p>
+                                        <p className="invite-reminder">Invite guests with the private link and share the six-character room code separately.</p>
                                     </div>
                                 )}
 
                                 {connection !== 'connected' && (
                                     <div className="connection-help" role="status">
-                                        {!backendConfigured
+                                        {connectionMessage
+                                            ? connectionMessage
+                                            : !backendConfigured
                                             ? 'The chat service is not configured for this deployment. Messages will stay on this device until a service is available.'
                                             : connection === 'offline'
                                                 ? 'You are offline. Encrypted messages stay on this device and will send when you reconnect.'
@@ -696,22 +810,33 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                                     </div>
                                 )}
 
-                                <div className="date-divider"><span>{todayLabel}</span></div>
                                 <div className="system-message">You joined {currentRoomName}</div>
                                 {presenceNotice && <div className="system-message" role="status">{presenceNotice}</div>}
                                 <div className="message-list" aria-live="polite">
-                                    {filteredMessages.map(message => (
-                                        <MessageBubble
-                                            key={message.id}
-                                            message={message}
-                                            isOwn={message.sender === nickname}
-                                            actions={roomActions.filter(action => action.messageId === message.id)}
-                                            replyTarget={message.replyTo ? messages.find(item => item.id === message.replyTo) : undefined}
-                                            onReply={setReplyingTo}
-                                            onReact={(messageId, emoji) => sendRoomAction({ kind: 'reaction', messageId, emoji })}
-                                            onPin={messageId => sendRoomAction({ kind: 'pin', messageId })}
-                                        />
-                                    ))}
+                                    {filteredMessages.map((message, index) => {
+                                        const previous = filteredMessages[index - 1];
+                                        const grouped = Boolean(previous
+                                            && previous.sender === message.sender
+                                            && message.timestamp - previous.timestamp < 5 * 60 * 1000
+                                            && sameLocalDay(previous.timestamp, message.timestamp));
+                                        return (
+                                            <Fragment key={message.id}>
+                                                {(!previous || !sameLocalDay(previous.timestamp, message.timestamp)) && (
+                                                    <div className="date-divider"><span>{messageDateLabel(message.timestamp)}</span></div>
+                                                )}
+                                                <MessageBubble
+                                                    message={message}
+                                                    isOwn={message.sender === nickname}
+                                                    isGrouped={grouped}
+                                                    actions={roomActions.filter(action => action.messageId === message.id)}
+                                                    replyTarget={message.replyTo ? messages.find(item => item.id === message.replyTo) : undefined}
+                                                    onReply={setReplyingTo}
+                                                    onReact={(messageId, emoji) => sendRoomAction({ kind: 'reaction', messageId, emoji })}
+                                                    onPin={messageId => sendRoomAction({ kind: 'pin', messageId })}
+                                                />
+                                            </Fragment>
+                                        );
+                                    })}
                                     {searchValue && filteredMessages.length === 0 && (
                                         <p className="search-empty">No loaded messages match “{searchValue}”.</p>
                                     )}
@@ -760,14 +885,15 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                             {showEmojiPicker && <div className="composer-emoji-picker" role="group" aria-label="Choose emoji">{['😀', '😂', '🥰', '👍', '❤️', '🎉', '🤔', '🙏', '🔥', '😢', '👀', '✨'].map(emoji => <button type="button" key={emoji} onClick={() => { setInputValue(value => `${value}${emoji}`); setShowEmojiPicker(false); }}>{emoji}</button>)}</div>}
                             </>
                         )}
+                        <p className="chat-trust-note"><LockKeyhole size={12} />Encrypted in your browser · retained in this room until expiry.</p>
                     </footer>
                 </main>
 
                 <aside className="details-sidebar" aria-label="Room details">
                     <section className="details-card members-card">
-                        <h2>Members <span>{memberCount}</span></h2>
+                        <h2>Members <span>{participantsAvailable ? memberCount : '—'}</span></h2>
                         <div className="member-group">Connected now</div>
-                        {participants.map(member => (
+                        {visibleParticipants.map(member => (
                             <div className="member-row" key={member.id}>
                                 <i className="mini-avatar avatar-neutral">{member.name.slice(0, 1).toUpperCase()}</i>
                                 <span>{member.name}</span>
@@ -775,19 +901,21 @@ export function ChatRoom({ roomId, nickname, cryptoKey, expiresAt, capability, r
                                 <i className="online-dot" aria-label="Online" />
                             </div>
                         ))}
-                        {participants.length === 0 && <p className="files-empty">No one is connected. Anyone with the invite and code can join.</p>}
+                        {!participantsAvailable
+                            ? <p className="files-empty">Presence will return when the room connection is restored.</p>
+                            : visibleParticipants.length === 0 && <p className="files-empty">No connected participants are reporting yet.</p>}
                     </section>
 
                     <section className="details-card security-card">
                         <div className="call-icon"><LockKeyhole size={17} /></div>
                         <h3>Private room access</h3>
-                        <p>The invite link and six-character code are both required. Names are not verified. Room data expires with this session.</p>
+                        <p>Guests need the invite and separate code. Display names are not verified. Encrypted room data is retained until the room expires.</p>
                         <button type="button" className="details-copy-button" onClick={() => void copyInvite()}><Copy size={15} />Copy room invite</button>
                         {currentRoomCode && <div className="room-access-code"><span>Room code: <strong>{currentRoomCode}</strong></span><button type="button" className="details-copy-button" onClick={() => void copyRoomCode()}><Copy size={14} />Copy code</button></div>}
                     </section>
 
-                    {showSettings && <section className="details-card room-settings-card">
-                        <h2>Room settings</h2>
+                    {showSettings && <section id="room-settings-panel" className="details-card room-settings-card">
+                        <div className="settings-heading"><h2>Room settings</h2><button type="button" onClick={closeSettings} aria-label="Close room settings">×</button></div>
                         {isHost ? <>
                             <label htmlFor="settings-room-name">Room name</label>
                             <input id="settings-room-name" value={editedRoomName} maxLength={48} onChange={event => setEditedRoomName(event.target.value)} />

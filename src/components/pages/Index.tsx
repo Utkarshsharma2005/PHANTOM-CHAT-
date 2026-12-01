@@ -1,13 +1,10 @@
 import { useState, useEffect } from 'react';
-import { useRouter } from 'next/navigation';
 import { HomeView } from '@/components/HomeView';
 import { base64ToKey, keyToBase64 } from '@/lib/crypto';
 import { clearSession, loadSession, saveSession } from '@/lib/sessionStore';
 import { createRoomOnServer, joinRoomOnServer } from '@/lib/realtime';
 
 const Index = () => {
-    const router = useRouter();
-
     // The invitation secret lives in the URL fragment, which browsers do not send
     // in HTTP requests. When the user follows a join link, pre-fill the form so
     // they only need to enter a nickname.
@@ -51,13 +48,13 @@ const Index = () => {
             }
             if (mounted) {
                 window.history.replaceState({}, '', `/?room=${saved.roomId}`);
-                router.replace('/chat');
+                window.location.assign('/chat');
             }
         }).catch(() => {
             if (mounted) console.error('Could not restore the locally stored chat session.');
         });
         return () => { mounted = false; };
-    }, [router]);
+    }, []);
 
     const persistSession = async (roomId: string, cryptoKey: CryptoKey, nickname: string, expiresAt: number, capability: string, roomName: string, roomCode: string | undefined, isHost: boolean) => {
         const keyBase64 = await keyToBase64(cryptoKey);
@@ -67,16 +64,17 @@ const Index = () => {
         const invite = `${window.location.origin}/?room=${roomId}&expiresAt=${expiresAt}#key=${encodeURIComponent(keyBase64)}`;
         sessionStorage.setItem(`phantom_link_${roomId}`, JSON.stringify({ invite, code: roomCode ?? '' }));
         window.history.replaceState({}, '', `/?room=${roomId}`);
-        router.replace('/chat');
+        window.location.assign('/chat');
     };
 
-    const handleCreateRoom = async (roomId: string, cryptoKey: CryptoKey, nickname: string, expiresAt: number, roomName: string, code: string) => {
-        const { capability, isHost } = await createRoomOnServer({ roomId, name: roomName, expiresAt, code });
+    const handleCreateRoom = async (roomId: string, cryptoKey: CryptoKey, nickname: string, expiresAt: number, roomName: string) => {
+        const { capability, isHost, code } = await createRoomOnServer({ roomId, name: roomName, expiresAt });
         await persistSession(roomId, cryptoKey, nickname, expiresAt, capability, roomName, code, isHost);
+        return code;
     };
     const handleJoinRoom = async (roomId: string, cryptoKey: CryptoKey, nickname: string, expiresAt: number, roomName: string, code: string) => {
         const { capability, isHost, roomName: serverRoomName } = await joinRoomOnServer(roomId, expiresAt, code);
-        await persistSession(roomId, cryptoKey, nickname, expiresAt, capability, serverRoomName, code, isHost);
+        await persistSession(roomId, cryptoKey, nickname, expiresAt, capability, serverRoomName, undefined, isHost);
     };
 
     // Build the full join link from auto-detected URL params (if any)

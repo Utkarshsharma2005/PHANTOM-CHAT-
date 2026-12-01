@@ -1,0 +1,86 @@
+:root {
+  --bg: #0A0A0B;
+  --sidebar: #0F0F11;
+  --card: #161617;
+  --card-hover: #1C1C1E;
+  --border: #232324;
+  --text-primary: #F5F5F7;
+  --text-secondary: #A1A1A6;
+  --text-muted: #6E6E73;
+  --btn-primary: #F5F5F7;
+  --btn-primary-hover: #FFFFFF;
+  --btn-primary-active: #E8E8ED;
+  --btn-secondary: #1C1C1E;
+  --btn-secondary-border: #2C2C2E;
+  --accent-muted: #D6D2B8;
+  --success: #34C759;
+  --danger: #FF6961;
+}
+
+:root {
+    --page: var(--bg);
+    --main: var(--bg);
+    --hover: var(--card-hover);
+    --border-color: var(--border);
+    --line: var(--border);
+    --text: var(--text-primary);
+    --secondary: var(--text-secondary);
+    --muted: var(--text-muted);
+    --accent: var(--accent-muted);
+    --accent-text: var(--btn-primary-text);
+    --warning-color: #FF9F0A;
+    --btn-primary-text: #000000;
+    --btn-secondary-hover: #2C2C2E;
+    --btn-secondary-hover-border: #3A3A3C;
+    --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+    --font-hero-size: 64px;
+    --font-section-size: 32px;
+    --font-card-title-size: 17px;
+    --font-message-size: 15px;
+    --font-name-size: 15px;
+    --font-label-size: 11px;
+    --font-small-size: 13px;
+    --radius-card: 12px;
+    --radius-input: 20px;
+    --radius-pill: 999px;
+    --radius-button: 12px;
+    --radius: var(--radius-card);
+    --space-1: 8px;
+    --space-2: 16px;
+    --space-3: 24px;
+    --space-4: 32px;
+
+    /* RGB channels consumed by Tailwind's color utilities. */
+    --tw-border: 35 35 36;
+    --tw-input: 44 44 46;
+    --tw-ring: 245 245 247;
+    --tw-background: 10 10 11;
+    --tw-foreground: 245 245 247;
+    --tw-primary: 245 245 247;
+    --tw-primary-foreground: 0 0 0;
+    --tw-secondary: 28 28 30;
+    --tw-secondary-foreground: 245 245 247;
+    --tw-destructive: 255 105 97;
+    --tw-destructive-foreground: 0 0 0;
+    --tw-warning: 255 159 10;
+    --tw-warning-foreground: 0 0 0;
+    --tw-muted: 22 22 23;
+    --tw-muted-foreground: 110 110 115;
+    --tw-accent: 214 210 184;
+    --tw-accent-foreground: 0 0 0;
+    --tw-popover: 22 22 23;
+    --tw-popover-foreground: 245 245 247;
+    --tw-card: 22 22 23;
+    --tw-card-foreground: 245 245 247;
+    --tw-hover: 28 28 30;
+    --tw-sidebar-background: 15 15 17;
+    --tw-sidebar-foreground: 245 245 247;
+    --tw-sidebar-primary: 245 245 247;
+    --tw-sidebar-primary-foreground: 0 0 0;
+    --tw-sidebar-accent: 28 28 30;
+    --tw-sidebar-accent-foreground: 245 245 247;
+    --tw-sidebar-border: 35 35 36;
+    --tw-sidebar-ring: 245 245 247;
+
+    color-scheme: dark;
+}

@@ -16,11 +16,14 @@ const config = z.object({
   MAX_CONNECTIONS: z.coerce.number().int().positive().default(2000),
   MAX_CONNECTIONS_PER_IP: z.coerce.number().int().positive().default(20),
   MAX_MESSAGES_PER_WINDOW: z.coerce.number().int().positive().default(30),
+  MAX_MESSAGES_PER_IP_PER_WINDOW: z.coerce.number().int().positive().default(300),
   TRUST_CF_CONNECTING_IP: z.enum(['true', 'false']).default('false').transform(value => value === 'true'),
 }).parse(process.env);
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_ROOM_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_ROOM_FILES = 20;
+const JOIN_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const generateJoinCode = () => Array.from(randomBytes(6), byte => JOIN_CODE_ALPHABET[byte & 31]).join('');
 if (config.NODE_ENV === 'production' && !config.REDIS_URL) {
   throw new Error('REDIS_URL is required in production for expiring room state');
 }
@@ -203,9 +206,20 @@ async function messageExists(roomId, messageId) {
 
 async function currentParticipants(roomId) {
   if (redis) {
-    const rows = await redis.hGetAll(`${roomKey(roomId)}:presence`);
+    const presenceKey = `${roomKey(roomId)}:presence`;
+    const rows = await redis.hGetAll(presenceKey);
     const cutoff = Date.now() - 65_000;
-    return Object.values(rows).map(value => JSON.parse(value)).filter(member => member.lastSeen >= cutoff);
+    const participants = [];
+    const staleIds = [];
+    for (const [id, value] of Object.entries(rows)) {
+      try {
+        const member = JSON.parse(value);
+        if (Number.isFinite(member.lastSeen) && member.lastSeen >= cutoff) participants.push(member);
+        else staleIds.push(id);
+      } catch { staleIds.push(id); }
+    }
+    if (staleIds.length) await redis.hDel(presenceKey, staleIds);
+    return participants;
   }
   return [...peers.values()].filter(peer => peer.roomId === roomId && peer.name).map(peer => ({ id: peer.peerId, name: peer.name, lastSeen: Date.now() }));
 }
@@ -256,10 +270,7 @@ async function rateAllowed(key, limit = config.MAX_MESSAGES_PER_WINDOW) {
   const current = localRate.get(key);
   if (!current || current.until < now) {
     if (localRate.size >= 10_000) {
-      for (const [existingKey, entry] of localRate) {
-        if (entry.until >= now) break;
-        localRate.delete(existingKey);
-      }
+      for (const [existingKey, entry] of localRate) if (entry.until < now) localRate.delete(existingKey);
       if (localRate.size >= 10_000) return false;
     }
     localRate.set(key, { count: 1, until: now + 10_000 });
@@ -291,16 +302,16 @@ app.post('/api/rooms', async (req, res) => {
     roomId: z.string().uuid(),
     name: z.string().trim().min(1).max(48).regex(/^[\p{L}\p{N} _.-]+$/u),
     expiresAt: z.number().int().positive(),
-    code: z.string().regex(/^[A-Z0-9]{6}$/),
   }).strict().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_room' });
-  const { roomId, name, expiresAt, code } = parsed.data;
+  const { roomId, name, expiresAt } = parsed.data;
   if (expiresAt <= Date.now() || expiresAt > Date.now() + 60 * 60 * 1000) return res.status(400).json({ error: 'invalid_expiry' });
+  const code = generateJoinCode();
   const capability = randomBytes(32).toString('hex');
   const room = { roomId, name, expiresAt, codeHash: codeDigest(code, roomId).toString('hex'), createdAt: Date.now() };
   try {
     if (!(await saveRoom(room, capability))) return res.status(409).json({ error: 'room_exists' });
-    return res.status(201).set('Cache-Control', 'no-store').json({ capability, isHost: true, room: { roomId, name, expiresAt } });
+    return res.status(201).set('Cache-Control', 'no-store').json({ capability, isHost: true, code, room: { roomId, name, expiresAt } });
   } catch {
     return res.status(503).json({ error: 'room_unavailable' });
   }
@@ -388,10 +399,11 @@ app.post('/api/rooms/:roomId/files', async (req, res) => {
     sender: z.string().trim().min(1).max(32).regex(/^[\p{L}\p{N} _.-]+$/u),
     timestamp: z.number().int().positive().max(Date.now() + 60_000),
     ciphertext: z.string().min(1).max(2_800_000).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u),
-    iv: z.string().length(16).regex(/^[A-Za-z0-9+/]{11}=$/u),
+    iv: z.string().length(16),
   }).strict().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_file' });
-  if (Buffer.from(parsed.data.ciphertext, 'base64').byteLength !== parsed.data.size + 16) return res.status(400).json({ error: 'invalid_file' });
+  if (Buffer.from(parsed.data.ciphertext, 'base64').byteLength !== parsed.data.size + 16
+      || Buffer.from(parsed.data.iv, 'base64').byteLength !== 12) return res.status(400).json({ error: 'invalid_file' });
   const capability = req.get('authorization')?.replace(/^Bearer /i, '') ?? '';
   let room;
   try {
@@ -518,20 +530,37 @@ const wss = new WebSocketServer({
 });
 const peers = new Map();
 const connectionsByIp = new Map();
+const pendingConnectionsByIp = new Map();
+let pendingConnections = 0;
+const MAX_PENDING_FRAMES_PER_SOCKET = 16;
+const MAX_SOCKET_BUFFER_BYTES = 1_048_576;
+
+function sendFrame(socket, frame) {
+  if (socket.readyState !== WebSocket.OPEN) return false;
+  if (socket.bufferedAmount > MAX_SOCKET_BUFFER_BYTES) {
+    socket.close(1013, 'slow consumer');
+    return false;
+  }
+  try {
+    socket.send(JSON.stringify(frame), error => {
+      if (error) socket.terminate();
+    });
+    return true;
+  } catch {
+    socket.terminate();
+    return false;
+  }
+}
 
 function broadcastLocal(roomId, packet, except, eventType = 'message') {
   for (const [socket, meta] of peers) {
     if (meta.roomId === roomId && socket !== except && socket.readyState === WebSocket.OPEN) {
-      if (socket.bufferedAmount > 1_048_576) {
-        socket.close(1008, 'slow consumer');
-        continue;
-      }
       const frame = eventType === 'message'
         ? { type: 'message', message: packet }
         : eventType === 'action'
           ? { type: 'action', action: packet }
           : { type: eventType, ...packet };
-      socket.send(JSON.stringify(frame));
+      sendFrame(socket, frame);
     }
   }
 }
@@ -544,37 +573,78 @@ server.on('upgrade', (request, socket, head) => {
   const capability = offeredProtocols.find(value => /^[a-f0-9]{64}$/i.test(value));
   const peerIp = clientIp(request);
   const currentIpConnections = connectionsByIp.get(peerIp) ?? 0;
+  const pendingIpConnections = pendingConnectionsByIp.get(peerIp) ?? 0;
   if (url.pathname !== '/ws' || !validRoomId(url.searchParams.get('roomId')) || !Number.isSafeInteger(requestedExpiry)
       || requestedExpiry <= Date.now() || requestedExpiry > Date.now() + 24 * 60 * 60 * 1000 || !originAllowed(origin)
       || !capability || !offeredProtocols.includes('phantom-v1')
-      || peers.size >= config.MAX_CONNECTIONS || currentIpConnections >= config.MAX_CONNECTIONS_PER_IP) {
+      || peers.size + pendingConnections >= config.MAX_CONNECTIONS
+      || currentIpConnections + pendingIpConnections >= config.MAX_CONNECTIONS_PER_IP) {
     socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
   }
-  wss.handleUpgrade(request, socket, head, ws => wss.emit('connection', ws, request, url.searchParams.get('roomId'), peerIp, requestedExpiry, capability));
+  pendingConnections += 1;
+  pendingConnectionsByIp.set(peerIp, pendingIpConnections + 1);
+  let reservationReleased = false;
+  const releaseReservation = () => {
+    if (reservationReleased) return;
+    reservationReleased = true;
+    pendingConnections -= 1;
+    const count = (pendingConnectionsByIp.get(peerIp) ?? 1) - 1;
+    if (count <= 0) pendingConnectionsByIp.delete(peerIp);
+    else pendingConnectionsByIp.set(peerIp, count);
+  };
+  let upgraded = false;
+  socket.once('close', () => { if (!upgraded) releaseReservation(); });
+  wss.handleUpgrade(request, socket, head, ws => {
+    upgraded = true;
+    wss.emit('connection', ws, request, url.searchParams.get('roomId'), peerIp, requestedExpiry, capability, releaseReservation);
+  });
 });
 
-wss.on('connection', async (ws, _request, roomId, peerIp, requestedExpiry, capability) => {
+wss.on('connection', async (ws, _request, roomId, peerIp, requestedExpiry, capability, releaseReservation) => {
+  let admissionSettled = false;
+  const finishAdmission = () => {
+    if (admissionSettled) return;
+    admissionSettled = true;
+    clearTimeout(admissionTimeout);
+    releaseReservation();
+  };
+  const admissionTimeout = setTimeout(() => {
+    finishAdmission();
+    ws.close(1013, 'connection authorization timed out');
+  }, 10_000);
+  admissionTimeout.unref();
+  ws.once('close', finishAdmission);
   let roomExpiry;
   try {
     roomExpiry = await getRoomExpiry(roomId, requestedExpiry);
     if (roomExpiry && !(await hasCapability(roomId, capability))) roomExpiry = null;
   }
-  catch { ws.close(1011, 'room unavailable'); return; }
-  if (!roomExpiry) { ws.close(1008, 'room expired'); return; }
+  catch { finishAdmission(); ws.close(1011, 'room unavailable'); return; }
+  if (!roomExpiry) { finishAdmission(); ws.close(1008, 'room expired'); return; }
+  let actions;
+  let files;
+  try { [actions, files] = await Promise.all([getRoomActions(roomId), getRoomFiles(roomId)]); }
+  catch { finishAdmission(); ws.close(1011, 'room unavailable'); return; }
+  if (ws.readyState !== WebSocket.OPEN) { finishAdmission(); return; }
   const peer = { roomId, alive: true, ip: peerIp, roomExpiry, peerId: randomUUID(), name: '' };
   connectionsByIp.set(peerIp, (connectionsByIp.get(peerIp) ?? 0) + 1);
   peers.set(ws, peer);
-  ws.send(JSON.stringify({ type: 'ready', actions: await getRoomActions(roomId), files: await getRoomFiles(roomId) }));
+  finishAdmission();
+  sendFrame(ws, { type: 'ready', actions, files });
   ws.on('pong', () => { peer.alive = true; });
-  ws.on('message', async raw => {
+  let pendingFrames = 0;
+  let messageQueue = Promise.resolve();
+  const processFrame = async raw => {
     try {
+      if (ws.readyState !== WebSocket.OPEN) return;
       if (raw.length > config.MAX_MESSAGE_BYTES) return ws.close(1009, 'message too large');
       const frame = JSON.parse(raw.toString());
       if (frame?.type === 'hello') {
+        if (peer.name) return sendFrame(ws, { type: 'error', code: 'presence_already_set' });
         const hello = z.object({ type: z.literal('hello'), name: z.string().trim().min(1).max(32).regex(/^[\p{L}\p{N} _.-]+$/u) }).strict().safeParse(frame);
-        if (!hello.success) return ws.send(JSON.stringify({ type: 'error', code: 'invalid_presence' }));
+        if (!hello.success) return sendFrame(ws, { type: 'error', code: 'invalid_presence' });
         peer.name = hello.data.name;
         const member = { id: peer.peerId, name: peer.name, lastSeen: Date.now() };
         if (redis) {
@@ -583,8 +653,13 @@ wss.on('connection', async (ws, _request, roomId, peerIp, requestedExpiry, capab
           await redis.expire(presenceKey, Math.max(1, Math.ceil((roomExpiry - Date.now()) / 1000)));
         }
         const participants = await currentParticipants(roomId);
-        ws.send(JSON.stringify({ type: 'members', members: participants }));
-        await publishPresence(roomId, { event: 'joined', member }, ws);
+        sendFrame(ws, { type: 'members', members: participants });
+        try { await publishPresence(roomId, { event: 'joined', member }, ws); }
+        catch (error) {
+          console.error('presence_fanout_failed', { name: error?.name ?? 'Error' });
+          sendFrame(ws, { type: 'error', code: 'fanout_unavailable' });
+          ws.close(1011, 'presence fanout unavailable');
+        }
         return;
       }
       if (frame?.type === 'action') {
@@ -595,17 +670,25 @@ wss.on('connection', async (ws, _request, roomId, peerIp, requestedExpiry, capab
             z.object({ kind: z.literal('pin'), messageId: z.string().uuid() }).strict(),
           ]),
         }).strict().safeParse(frame);
-        if (!parsedAction.success) return ws.send(JSON.stringify({ type: 'error', code: 'invalid_action' }));
+        if (!parsedAction.success) return sendFrame(ws, { type: 'error', code: 'invalid_action' });
         if (Date.now() >= roomExpiry) return ws.close(1008, 'room expired');
-        if (!(await messageExists(roomId, parsedAction.data.action.messageId))) return ws.send(JSON.stringify({ type: 'error', code: 'message_not_found' }));
+        if (!(await messageExists(roomId, parsedAction.data.action.messageId))) return sendFrame(ws, { type: 'error', code: 'message_not_found' });
         let allowed;
-        try { allowed = await rateAllowed(`phantom:action:${roomId}:${peer.ip}`, 30); }
-        catch { return ws.send(JSON.stringify({ type: 'error', code: 'rate_limit_unavailable' })); }
-        if (!allowed) return ws.send(JSON.stringify({ type: 'error', code: 'rate_limited' }));
+        try { allowed = await rateAllowed(`phantom:action:${roomId}:${tokenDigest(capability)}`, 30); }
+        catch { return sendFrame(ws, { type: 'error', code: 'rate_limit_unavailable' }); }
+        if (!allowed) return sendFrame(ws, { type: 'error', code: 'rate_limited' });
         const action = await toggleRoomAction(roomId, parsedAction.data.action, tokenDigest(capability), roomExpiry);
         broadcastLocal(roomId, action, ws, 'action');
-        if (publisher) await publisher.publish(topic, JSON.stringify({ instanceId, roomId, packet: action, eventType: 'action' }));
-        ws.send(JSON.stringify({ type: 'action', action }));
+        if (publisher) {
+          try { await publisher.publish(topic, JSON.stringify({ instanceId, roomId, packet: action, eventType: 'action' })); }
+          catch (error) {
+            console.error('action_fanout_failed', { name: error?.name ?? 'Error' });
+            sendFrame(ws, { type: 'error', code: 'fanout_unavailable' });
+            ws.close(1011, 'action fanout unavailable');
+            return;
+          }
+        }
+        sendFrame(ws, { type: 'action', action });
         return;
       }
       const parsed = z.object({
@@ -619,19 +702,22 @@ wss.on('connection', async (ws, _request, roomId, peerIp, requestedExpiry, capab
           replyTo: z.string().uuid().optional(),
         }).strict(),
       }).strict().safeParse(JSON.parse(raw.toString()));
-      if (!parsed.success) return ws.send(JSON.stringify({ type: 'error', code: 'invalid_message' }));
+      if (!parsed.success) return sendFrame(ws, { type: 'error', code: 'invalid_message' });
       if (Date.now() >= roomExpiry) return ws.close(1008, 'room expired');
       if (parsed.data.message.replyTo && !(await messageExists(roomId, parsed.data.message.replyTo))) {
-        return ws.send(JSON.stringify({ type: 'error', code: 'reply_target_not_found' }));
+        return sendFrame(ws, { type: 'error', code: 'reply_target_not_found' });
       }
       let allowed;
-      try { allowed = await rateAllowed(`phantom:rate:${roomId}:${peer.ip}`); }
+      try {
+        allowed = await rateAllowed(`phantom:rate:${roomId}:${tokenDigest(capability)}`);
+        if (allowed) allowed = await rateAllowed(`phantom:rate-ip:${roomId}:${peer.ip}`, config.MAX_MESSAGES_PER_IP_PER_WINDOW);
+      }
       catch {
-        ws.send(JSON.stringify({ type: 'error', code: 'rate_limit_unavailable' }));
+        sendFrame(ws, { type: 'error', code: 'rate_limit_unavailable' });
         return;
       }
       if (!allowed) {
-        return ws.send(JSON.stringify({ type: 'error', code: 'rate_limited' }));
+        return sendFrame(ws, { type: 'error', code: 'rate_limited', id: parsed.data.message.id, retryAfterMs: 10_000 });
       }
       const message = parsed.data.message;
       let packet = messageEnvelope(message);
@@ -653,22 +739,31 @@ wss.on('connection', async (ws, _request, roomId, peerIp, requestedExpiry, capab
           localRooms.set(roomId, room.slice(-1000));
         }
       } catch {
-        return ws.send(JSON.stringify({ type: 'error', code: 'message_not_saved' }));
+        return sendFrame(ws, { type: 'error', code: 'message_not_saved' });
       }
       broadcastLocal(roomId, packet, ws);
       if (publisher) {
         try { await publisher.publish(topic, JSON.stringify({ instanceId, roomId, packet })); }
         catch (error) {
           console.error('redis_publish_failed', { name: error?.name ?? 'Error' });
-          ws.send(JSON.stringify({ type: 'error', code: 'fanout_unavailable', id: packet.id }));
+          sendFrame(ws, { type: 'error', code: 'fanout_unavailable', id: packet.id });
           ws.close(1011, 'message fanout unavailable');
           return;
         }
       }
-      ws.send(JSON.stringify({ type: 'ack', id: packet.id }));
+      sendFrame(ws, { type: 'ack', id: packet.id });
     } catch {
-      ws.send(JSON.stringify({ type: 'error', code: 'invalid_payload' }));
+      sendFrame(ws, { type: 'error', code: 'invalid_payload' });
     }
+  };
+  ws.on('message', (raw, isBinary) => {
+    if (isBinary) { ws.close(1003, 'text frames required'); return; }
+    if (pendingFrames >= MAX_PENDING_FRAMES_PER_SOCKET) {
+      ws.close(1013, 'too many pending frames');
+      return;
+    }
+    pendingFrames += 1;
+    messageQueue = messageQueue.then(() => processFrame(raw)).finally(() => { pendingFrames -= 1; });
   });
   const removePeer = () => {
     if (!peers.delete(ws)) return;
@@ -705,11 +800,6 @@ const expirySweep = setInterval(() => {
 const localCleanup = setInterval(() => {
   const now = Date.now();
   for (const [key, value] of localRate) if (value.until < now) localRate.delete(key);
-  for (const [roomId, room] of localRooms) {
-    const active = room.filter(item => item.expiresAt.getTime() > now);
-    if (active.length) localRooms.set(roomId, active);
-    else localRooms.delete(roomId);
-  }
   for (const [roomId, room] of localRoomData) if (room.expiresAt <= now) {
     localRoomData.delete(roomId);
     localRooms.delete(roomId);
@@ -725,7 +815,10 @@ const localCleanup = setInterval(() => {
 
 server.listen(config.PORT, '0.0.0.0', () => console.log('server_listening', { port: config.PORT }));
 
+let shuttingDown = false;
 function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   clearInterval(heartbeat);
   clearInterval(expirySweep);
   clearInterval(localCleanup);
@@ -734,7 +827,8 @@ function shutdown() {
     await Promise.allSettled([redis?.quit(), publisher?.quit(), subscriber?.quit()]);
     process.exit(0);
   });
-  setTimeout(() => process.exit(1), 10_000).unref();
+  const shutdownTimeout = setTimeout(() => process.exit(1), 10_000);
+  shutdownTimeout.unref();
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

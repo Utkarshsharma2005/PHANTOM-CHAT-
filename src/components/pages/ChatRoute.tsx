@@ -1,12 +1,10 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
 import { ChatRoom } from '@/components/ChatRoom';
 import { clearSession, loadSession, type StoredSession } from '@/lib/sessionStore';
 
 export default function ChatRoute() {
-    const router = useRouter();
     const [session, setSession] = useState<StoredSession | null>(null);
     const [isLoading, setIsLoading] = useState(true);
 
@@ -17,17 +15,17 @@ export default function ChatRoute() {
             if (!activeMarker || !saved || !saved.roomId || !saved.nickname || !saved.capability || !saved.roomName || saved.expiresAt <= Date.now()) {
                 if (saved?.roomId) localStorage.removeItem(`phantom_outbox_${saved.roomId}`);
                 await clearSession();
-                if (mounted) router.replace('/#start');
+                if (mounted) window.location.assign('/#start');
                 return;
             }
             if (mounted) setSession(saved);
         }).catch(() => {
-            if (mounted) router.replace('/#start');
+            if (mounted) window.location.assign('/#start');
         }).finally(() => {
             if (mounted) setIsLoading(false);
         });
         return () => { mounted = false; };
-    }, [router]);
+    }, []);
 
     const handleLeave = () => {
         const currentSession = session;
@@ -38,7 +36,7 @@ export default function ChatRoute() {
             localStorage.removeItem(`phantom_outbox_${currentSession.roomId}`);
             sessionStorage.removeItem(`phantom_link_${currentSession.roomId}`);
         }
-        router.replace('/');
+        window.location.assign('/');
     };
 
     if (isLoading || !session) {

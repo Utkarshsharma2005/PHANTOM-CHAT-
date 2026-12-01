@@ -38,6 +38,14 @@ MongoDB message persistence has been removed. The backend does not receive plain
 - Local outbox messages contain ciphertext only and are removed after acknowledgement or room expiry.
 - In development without Redis, rooms and messages are process-local and lost when the service restarts. Production requires Redis.
 
+## Realtime capacity safeguards
+
+- WebSocket upgrades check origin, room expiry, and a room capability before accepting a peer. Pending handshakes count against the process-wide and per-IP connection caps so simultaneous upgrades cannot exceed those limits.
+- Defaults are 2,000 connections and 20 connections per IP per service process. Message sending is limited per capability and per IP. These are per-process limits, not a guarantee of a specific production capacity.
+- Each socket processes text frames in order, rejects binary frames, and bounds queued frames. Outbound fanout closes slow consumers instead of allowing unbounded socket buffers.
+- Redis pub/sub distributes messages, reactions, pins, and presence across service instances. This does not make delivery durable during a Redis/pub-sub outage; reconnect restores persisted room state where it remains available.
+- Fanout is proportional to the number of connected peers in a room. Real capacity depends on message rate and size, room size, instance count, Redis, network limits, and hosting configuration. Load testing against the production topology is still required before publishing capacity claims.
+
 ## Known limits
 
 - Redis can lose state during outages or eviction; reconnect is not guaranteed if the active Redis data is lost.

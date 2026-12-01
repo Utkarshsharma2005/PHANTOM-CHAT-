@@ -44,7 +44,7 @@ export function websocketUrl(roomId: string, expiresAt: number): string {
   return `${base.replace(/\/$/, '')}/ws?roomId=${encodeURIComponent(roomId)}&expiresAt=${expiresAt}`;
 }
 
-export async function createRoomOnServer(input: { roomId: string; name: string; expiresAt: number; code: string }) {
+export async function createRoomOnServer(input: { roomId: string; name: string; expiresAt: number }) {
   if (!apiBase) throw new Error('Chat backend is not configured');
   let response: Response;
   try {
@@ -55,9 +55,9 @@ export async function createRoomOnServer(input: { roomId: string; name: string; 
     throw new Error('CHAT_SERVICE_UNAVAILABLE');
   }
   if (response.status === 429) throw new Error('ROOM_CREATE_RATE_LIMITED');
-  if (response.status >= 500) throw new Error('CHAT_SERVICE_UNAVAILABLE');
+  if (response.status === 404 || response.status >= 500) throw new Error('CHAT_SERVICE_UNAVAILABLE');
   if (!response.ok) throw new Error('ROOM_CREATE_FAILED');
-  return z.object({ capability: z.string().length(64), isHost: z.boolean() }).parse(await response.json());
+  return z.object({ capability: z.string().length(64), isHost: z.boolean(), code: z.string().regex(/^[A-Z0-9]{6}$/) }).parse(await response.json());
 }
 
 export async function joinRoomOnServer(roomId: string, expiresAt: number, code: string) {
@@ -73,7 +73,7 @@ export async function joinRoomOnServer(roomId: string, expiresAt: number, code: 
   if (response.status === 403) throw new Error('INVALID_CODE');
   if (response.status === 410) throw new Error('ROOM_EXPIRED');
   if (response.status === 429) throw new Error('JOIN_RATE_LIMITED');
-  if (response.status >= 500) throw new Error('CHAT_SERVICE_UNAVAILABLE');
+  if (response.status === 404 || response.status >= 500) throw new Error('CHAT_SERVICE_UNAVAILABLE');
   if (!response.ok) throw new Error('ROOM_UNAVAILABLE');
   return z.object({ capability: z.string().length(64), isHost: z.boolean(), room: z.object({ name: z.string(), expiresAt: z.number() }) })
     .transform(value => ({ capability: value.capability, isHost: value.isHost, roomName: value.room.name }))

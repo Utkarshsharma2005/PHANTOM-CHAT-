@@ -9,12 +9,12 @@ export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
     title: 'Phantom — private rooms',
-    description: 'Invite-only conversations, encrypted in your browser.',
-    robots: { index: false, follow: false },
+    description: 'Invite-only, time-limited chat rooms with message encryption in your browser.',
+    robots: { index: true, follow: true },
 };
 
 export const viewport: Viewport = {
-    themeColor: '#111214',
+    themeColor: '#0A0A0B',
     colorScheme: 'dark',
 };
 
