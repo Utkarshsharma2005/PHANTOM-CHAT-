@@ -1,36 +1,55 @@
 # Phantom Chat architecture
 
-## Current deployable slice
+## Current implementation
 
 ```text
-Browser (Next.js app on Vercel)
-  ├─ Web Crypto AES-256-GCM; key is supplied by invite URL fragment
-  ├─ IndexedDB: non-exportable CryptoKey + active room metadata
-  ├─ localStorage: encrypted unsent-message outbox
+Browser (Next.js client)
+  ├─ Web Crypto AES-GCM message encryption
+  ├─ IndexedDB: room key, display name, room capability, expiry (cleared after tab session ends)
+  ├─ sessionStorage: active-tab marker and invite copy data
+  ├─ localStorage: encrypted unsent-message envelopes
   └─ HTTPS / WSS
         ↓
-Render Node service (Express + ws)
-  ├─ MongoDB: encrypted message envelopes, unique room/message ID, expiry index
-  ├─ Redis: cross-instance pub/sub, short-lived ciphertext history cache, and short-window throttling
-  └─ Health endpoint, origin checks, payload limits, heartbeat, graceful shutdown
+Node service (Express + ws)
+  ├─ Redis: active room metadata and code hash (room TTL)
+  ├─ Redis: encrypted message envelopes (room TTL)
+  ├─ Redis: reactions and pin state (room TTL)
+  ├─ Redis: cross-instance pub/sub and rate limits
+  └─ Development fallback: process memory only
 ```
 
-The backend is a stateless relay at the application layer. It stores message ciphertext and routing metadata, never decrypted text or room keys. A unique `(roomId, messageId)` index makes persistence idempotent. MongoDB TTL indexes remove expired room and message documents. Redis pub/sub distributes a room message to sockets connected to other Render instances; a 15-second cache holds only ciphertext history and is invalidated on sends. Redis is not the source of durable history.
+MongoDB message persistence has been removed. The backend does not receive plaintext message content or the room encryption key. Redis holds encrypted envelopes and session metadata while a room is active; this is temporary storage, not “never stored.” Deployment-level Redis persistence, backups, eviction behavior, and physical deletion guarantees still need verification before making stronger deletion claims.
 
-## Realtime and recovery
+## Room access
 
-- Clients fetch the latest 100 room envelopes over HTTPS, decrypt locally, then connect to `/ws`. Scrolling to the top fetches older pages using a stable `(createdAt, messageId)` cursor so the UI can reach all retained room history.
-- New envelopes are AES-GCM encrypted before the WebSocket send. The room ID, message ID, and sender label are authenticated as additional data.
-- The sender keeps encrypted outbound envelopes locally until the backend acknowledges them. Retry uses the same ID, so duplicate submissions do not create duplicate stored messages.
-- Reconnect uses capped exponential backoff with jitter. The backend pings connections and closes stale peers. A deploy or network outage causes reconnect and history resynchronization.
-- The browser session key is stored as a non-exportable `CryptoKey` in IndexedDB. Browser storage can still be read or used by same-origin script, browser extensions, malware, or anyone with access to the unlocked profile. Clearing browser site data removes this recovery state.
+- The client generates a random room ID, AES key, and six-character code using Web Crypto.
+- The create endpoint stores the room name, fixed expiry, and a per-room scrypt digest of the code in Redis. The raw code is returned to the creator for separate sharing.
+- Joining requires the URL and code. The server rate-limits attempts, compares the code digest, and issues a fresh 256-bit room capability.
+- History requests use the capability in an Authorization header. WebSocket handshakes offer the capability as a subprotocol, not in the URL.
+- Capabilities are stored as digests and expire with the room. A browser retains its capability in IndexedDB to reconnect after refresh/network interruption in the same tab session. When the tab session ends, the next app visit clears local room credentials and outbox.
+- The six-character code is an additional access check, not the encryption key. Room capabilities enforce access after successful code verification.
 
-## Scaling and availability
+## Message flow and expiry
 
-The service keeps live socket membership in process memory only. MongoDB and Redis are shared dependencies, so instances can be replaced or horizontally scaled without losing messages or room fan-out. Render's load balancer can place a reconnect on any instance; Redis pub/sub and the database make that safe. The first Render blueprint uses one service instance to keep the initial deployment small. Increase its compute plan for vertical scaling; manually increase `numInstances` for horizontal scaling, or configure CPU/memory autoscaling on an eligible Render workspace. Use a paid/persistent Redis plan for production. A free/ephemeral cache is not suitable for dependable cross-instance fan-out.
+- The browser encrypts each message with AES-GCM. Reply target IDs are authenticated as additional data when present.
+- WebSocket sends use a message ID for idempotent retries. Redis atomically inserts a message by ID into a room hash and an ordered index; both keys receive the room's remaining TTL.
+- History is paginated and requires a valid room capability. The client decrypts returned envelopes locally.
+- Reactions and pins are keyed by room and expire with the room. The current live room protocol restores active actions on reconnect.
+- Local outbox messages contain ciphertext only and are removed after acknowledgement or room expiry.
+- In development without Redis, rooms and messages are process-local and lost when the service restarts. Production requires Redis.
 
-MongoDB Atlas and Render should be placed in nearby regions. Restrict Atlas network access to the backend service's egress strategy, use a least-privilege database user, and enable backups appropriate to the retention policy. Vercel hosts the Next.js frontend; `NEXT_PUBLIC_API_URL` points to the Render URL. The current config adds a per-response CSP nonce and immutable caching for Next static assets. No service should persist plaintext messages.
+## Realtime capacity safeguards
 
-## Intentionally not claimed
+- WebSocket upgrades check origin, room expiry, and a room capability before accepting a peer. Pending handshakes count against the process-wide and per-IP connection caps so simultaneous upgrades cannot exceed those limits.
+- Defaults are 2,000 connections and 20 connections per IP per service process. Message sending is limited per capability and per IP. These are per-process limits, not a guarantee of a specific production capacity.
+- Each socket processes text frames in order, rejects binary frames, and bounds queued frames. Outbound fanout closes slow consumers instead of allowing unbounded socket buffers.
+- Redis pub/sub distributes messages, reactions, pins, and presence across service instances. This does not make delivery durable during a Redis/pub-sub outage; reconnect restores persisted room state where it remains available.
+- Fanout is proportional to the number of connected peers in a room. Real capacity depends on message rate and size, room size, instance count, Redis, network limits, and hosting configuration. Load testing against the production topology is still required before publishing capacity claims.
 
-This release does not have user accounts, authenticated device identities, group membership control, a Signal-compatible handshake, a Double Ratchet, key verification, or forward secrecy. The invite link is a bearer secret: anyone with it can join and decrypt the room. A sender name is user-controlled metadata. The in-repository X3DH/ratchet draft is not connected to this data path and must not be treated as production security code. Do not use this release for high-risk communications until an established, independently reviewed protocol implementation replaces the shared room-key design.
+## Known limits
+
+- Redis can lose state during outages or eviction; reconnect is not guaranteed if the active Redis data is lost.
+- The room code has only six characters. Rate limiting raises the cost of guessing but does not make it a high-entropy secret.
+- Display names are user supplied. There is no identity verification, account system, live presence, multi-room navigation, file storage, or call signaling yet.
+- Message search currently searches decrypted messages loaded in the browser, not all retained room history.
+- The UI countdown reflects the room expiry. Redis TTL cleanup can lag the exact displayed deadline, and deployment persistence settings affect deletion guarantees.

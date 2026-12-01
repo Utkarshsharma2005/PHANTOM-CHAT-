@@ -25,3 +25,10 @@ out
 *.njsproj
 *.sln
 *.sw?
+.env.example
+AGENT.md
+README.md
+/home/anshu-04/Projects/PHANTOM-CHAT-/.code-review-graph
+
+/home/anshu-04/Projects/PHANTOM-CHAT-/docs
+/home/anshu-04/Projects/PHANTOM-CHAT-/src/lib/crypto.enc

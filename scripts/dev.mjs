@@ -1,8 +1,16 @@
 import { spawn } from 'node:child_process';
 
+const chatApiPort = process.env.CHAT_API_PORT ?? '4000';
+const webPort = process.env.WEB_PORT ?? '5173';
+const apiUrl = process.env.CHAT_API_PORT
+  ? `http://localhost:${chatApiPort}`
+  : process.env.NEXT_PUBLIC_API_URL ?? `http://localhost:${chatApiPort}`;
 const children = [
-  spawn(process.execPath, ['--watch', 'server/index.mjs'], { stdio: 'inherit', env: process.env }),
-  spawn(process.execPath, ['node_modules/next/dist/bin/next', 'dev', '--port', '5173'], { stdio: 'inherit', env: process.env }),
+  spawn(process.execPath, ['--watch', 'server/index.mjs'], { stdio: 'inherit', env: { ...process.env, PORT: chatApiPort } }),
+  spawn(process.execPath, ['node_modules/next/dist/bin/next', 'dev', '--port', webPort], {
+    stdio: 'inherit',
+    env: { ...process.env, NEXT_PUBLIC_API_URL: apiUrl },
+  }),
 ];
 
 let stopping = false;

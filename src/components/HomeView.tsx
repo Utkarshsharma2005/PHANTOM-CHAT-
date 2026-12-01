@@ -1,24 +1,22 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
     ArrowRight,
-    Check,
+    ArrowUpRight,
+    ClipboardPaste,
     Clock3,
     Link2,
     LockKeyhole,
-    MessageCircle,
     ShieldCheck,
     Users,
 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { SiteFooter } from '@/components/SiteFooter';
 import { generateKey, keyToBase64, generateRoomId, base64ToKey } from '../lib/crypto';
 import { toast } from 'sonner';
-import { gsap } from 'gsap';
-import { ScrollTrigger } from 'gsap/ScrollTrigger';
 
 interface HomeViewProps {
-    onCreateRoom: (roomId: string, key: CryptoKey, nickname: string, expiresAt: number) => void | Promise<void>;
-    onJoinRoom: (roomId: string, key: CryptoKey, nickname: string, expiresAt: number) => void | Promise<void>;
+    onCreateRoom: (roomId: string, key: CryptoKey, nickname: string, expiresAt: number, roomName: string) => Promise<string>;
+    onJoinRoom: (roomId: string, key: CryptoKey, nickname: string, expiresAt: number, roomName: string, code: string) => void | Promise<void>;
     autoJoinLink?: string;
 }
 
@@ -29,52 +27,53 @@ const DURATION_OPTIONS = [
     { label: '01h', value: 60 },
 ];
 
-const steps = [
-    { number: '01', title: 'Choose your name', description: 'No account or profile to create.', icon: Users },
-    { number: '02', title: 'Create and invite', description: 'Share a private link with the people you choose.', icon: Link2 },
-    { number: '03', title: 'Talk in real time', description: 'Messages are encrypted in your browser.', icon: MessageCircle },
-    { number: '04', title: 'Room closes', description: 'The room expires when its timer ends.', icon: Clock3 },
+const STEPS = [
+    {
+        number: '01',
+        title: 'Set up a room',
+        description: 'Choose your display name and set a room timer from 5 to 60 minutes.',
+    },
+    {
+        number: '02',
+        title: 'Share access',
+        description: 'Get a private invite link and a separate six-character join code.',
+    },
+    {
+        number: '03',
+        title: 'Talk privately',
+        description: 'Messages are encrypted in your browser before the relay receives them.',
+    },
+    {
+        number: '04',
+        title: 'Room expires',
+        description: 'The room and its retained data expire when the selected timer ends.',
+    },
 ];
 
 export function HomeView({ onCreateRoom, onJoinRoom, autoJoinLink }: HomeViewProps) {
-    const heroCopyRef = useRef<HTMLDivElement>(null);
     const [nickname, setNickname] = useState('');
+    const [roomName, setRoomName] = useState('Private room');
+    const [joinCode, setJoinCode] = useState('');
+    const [joinCodeTouched, setJoinCodeTouched] = useState(false);
     const [duration, setDuration] = useState(15);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [joinLink, setJoinLink] = useState(autoJoinLink ?? '');
+    const selectedDuration = DURATION_OPTIONS.find(item => item.value === duration)?.label ?? '15m';
+    const joinCodeIsValid = /^[A-Z0-9]{6}$/.test(joinCode);
+    const showJoinCodeError = joinCodeTouched && !joinCodeIsValid;
 
     useEffect(() => {
         if (autoJoinLink) setJoinLink(autoJoinLink);
     }, [autoJoinLink]);
 
-    useEffect(() => {
-        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || !heroCopyRef.current) return;
-        gsap.registerPlugin(ScrollTrigger);
-        const context = gsap.context(() => {
-            gsap.fromTo(
-                '.hero-copy > *',
-                { autoAlpha: 0, y: 16 },
-                {
-                    autoAlpha: 1,
-                    y: 0,
-                    duration: 0.55,
-                    stagger: 0.07,
-                    ease: 'power2.out',
-                    scrollTrigger: {
-                        trigger: heroCopyRef.current,
-                        start: 'top 82%',
-                        once: true,
-                    },
-                },
-            );
-        }, heroCopyRef);
-        return () => context.revert();
-    }, []);
-
     const validateName = () => {
         const displayName = nickname.trim();
+        if (!displayName) {
+            toast.error('Add a name before entering a room.');
+            return null;
+        }
         if (!/^[\p{L}\p{N} _.-]{1,32}$/u.test(displayName)) {
-            toast.error('Enter a name using up to 32 letters, numbers, spaces, periods, underscores, or hyphens.');
+            toast.error('Use up to 32 letters, numbers, spaces, periods, underscores, or hyphens.');
             return null;
         }
         return displayName;
@@ -91,17 +90,34 @@ export function HomeView({ onCreateRoom, onJoinRoom, autoJoinLink }: HomeViewPro
             const expiresAt = Date.now() + duration * 60 * 1000;
             const invite = `${window.location.origin}/?room=${roomId}&expiresAt=${expiresAt}#key=${encodeURIComponent(keyBase64)}`;
 
-            sessionStorage.setItem(`phantom_link_${roomId}`, invite);
-            window.history.replaceState({}, '', `/?room=${roomId}`);
-            await onCreateRoom(roomId, key, displayName, expiresAt);
+            const code = await onCreateRoom(roomId, key, displayName, expiresAt, roomName.trim() || 'Private room');
+            sessionStorage.setItem(`phantom_link_${roomId}`, JSON.stringify({ invite, code }));
             try {
                 await navigator.clipboard.writeText(invite);
-                toast.success('Private invite copied. Share it only with people you trust.');
+                toast.success('Invite copied. Share the separate room code too.', {
+                    description: `Room code: ${code}`,
+                    duration: 7000,
+                    action: {
+                        label: 'Copy code',
+                        onClick: () => {
+                            void navigator.clipboard.writeText(code)
+                                .then(() => toast.success('Room code copied.'))
+                                .catch(() => toast.error('Could not copy the room code.'));
+                        },
+                    },
+                });
             } catch {
-                toast.info('Room created. Use Copy invite in the room to share the private link.');
+                toast.info('Room created. Copy the private invite in the room, then share this separate code.', {
+                    description: `Room code: ${code}`,
+                    duration: 7000,
+                });
             }
-        } catch {
-            toast.error('The room could not be created. Please try again.');
+        } catch (error) {
+            toast.error(error instanceof Error && error.message === 'ROOM_CREATE_RATE_LIMITED'
+                ? 'Too many rooms were created from this connection. Wait a few seconds and try again.'
+                : error instanceof Error && error.message === 'CHAT_SERVICE_UNAVAILABLE'
+                    ? 'The chat service is offline or unreachable. Your room was not created.'
+                    : 'The room could not be created. Please try again.');
         } finally {
             setIsSubmitting(false);
         }
@@ -114,33 +130,59 @@ export function HomeView({ onCreateRoom, onJoinRoom, autoJoinLink }: HomeViewPro
             toast.error('Paste a room invite to continue.');
             return;
         }
-
         setIsSubmitting(true);
         try {
             const url = new URL(joinLink.trim(), window.location.origin);
             const roomId = url.searchParams.get('room');
             const keyBase64 = new URLSearchParams(url.hash.slice(1)).get('key');
             const expiryParam = url.searchParams.get('expiresAt');
-            const requestedExpiry = expiryParam === null ? undefined : Number(expiryParam);
+            const requestedExpiry = Number(expiryParam);
             if (url.origin !== window.location.origin || url.pathname !== '/'
-                || !roomId || !/^[0-9a-f-]{36}$/i.test(roomId) || !keyBase64) {
+                || !roomId || !/^[0-9a-f-]{36}$/i.test(roomId) || !keyBase64 || expiryParam === null) {
                 toast.error('This invite is incomplete. Ask the room creator for a new link.');
                 return;
             }
-            if (requestedExpiry !== undefined && (!Number.isSafeInteger(requestedExpiry) || requestedExpiry <= Date.now())) {
+            if (!Number.isSafeInteger(requestedExpiry) || requestedExpiry <= Date.now()) {
                 toast.error('This invite expired. Ask the room creator for a new one.');
                 return;
             }
 
             const key = await base64ToKey(keyBase64);
-            const expiresAt = requestedExpiry ?? Date.now() + 15 * 60 * 1000;
-            sessionStorage.setItem(`phantom_link_${roomId}`, url.href);
+            const expiresAt = requestedExpiry;
+            if (!/^[A-Z0-9]{6}$/.test(joinCode.trim().toUpperCase())) {
+                setJoinCodeTouched(true);
+                toast.error('Enter the six-character room code shared separately by the host.');
+                return;
+            }
+            await onJoinRoom(roomId, key, displayName, expiresAt, '', joinCode.trim().toUpperCase());
             window.history.replaceState({}, '', `/?room=${roomId}`);
-            await onJoinRoom(roomId, key, displayName, expiresAt);
-        } catch {
-            toast.error('This invite could not be opened. Check the link and try again.');
+        } catch (error) {
+            const code = error instanceof Error ? error.message : '';
+            toast.error(code === 'INVALID_CODE'
+                ? 'That room code is incorrect. Check the six-character code with the room creator.'
+                : code === 'ROOM_EXPIRED'
+                    ? 'This invite has expired. Ask the host to create a new room.'
+                    : code === 'JOIN_RATE_LIMITED'
+                        ? 'Too many join attempts. Wait a few seconds and try again.'
+                        : code === 'CHAT_SERVICE_UNAVAILABLE'
+                            ? 'The chat service is offline or unreachable. Try again when it is available.'
+                            : 'This invite could not be opened. Check that it is complete and belongs to this website.');
         } finally {
             setIsSubmitting(false);
+        }
+    };
+
+    const pasteInvite = async () => {
+        try {
+            const pastedInvite = await navigator.clipboard.readText();
+            if (!pastedInvite.trim()) {
+                toast.info('Your clipboard does not contain an invite link.');
+                return;
+            }
+            setJoinLink(pastedInvite.trim());
+            toast.success('Invite link pasted.');
+        } catch {
+            toast.error('Clipboard access is unavailable. Paste the invite into the field.');
         }
     };
 
@@ -148,82 +190,109 @@ export function HomeView({ onCreateRoom, onJoinRoom, autoJoinLink }: HomeViewPro
         <main className="landing-page">
             <header className="landing-nav">
                 <a className="brand-lockup" href="/" aria-label="Phantom home">
-                    <span className="brand-symbol">P</span>
+                    <span className="brand-symbol" aria-hidden="true">S</span>
                     <span>phantom<span className="brand-period">.</span></span>
                 </a>
-                <nav aria-label="Main navigation" className="landing-nav-links">
+                <nav className="landing-links" aria-label="Main navigation">
                     <a href="#how-it-works">How it works</a>
-                    <a href="#start">Create or join</a>
+                    <a href="/privacy">Privacy</a>
                 </nav>
-                <a className="nav-link" href="#start">Enter a room <ArrowRight size={16} /></a>
+                <a className="nav-cta" href="#start">Start a room <ArrowRight size={16} /></a>
             </header>
 
             <section className="landing-hero">
-                <div className="hero-copy" ref={heroCopyRef}>
-                    <p className="hero-kicker">MADE FOR YOUR PEOPLE <span aria-hidden="true">·</span> NO ACCOUNT REQUIRED</p>
-                    <h1 className="hero-title">A quieter place<br />to talk.</h1>
+                <div className="hero-copy">
+                    <div className="hero-kicker">Private <span aria-hidden="true">·</span> No account <span aria-hidden="true">·</span> Timed rooms</div>
+                    <h1 className="hero-title">A quieter place to talk.</h1>
                     <p className="hero-description">
-                        Invite-only rooms for real-time conversations. Messages are encrypted in your browser, and the room closes when its timer ends.
+                        Invite-only rooms. Messages are encrypted in your browser. The room closes when its timer ends.
                     </p>
                     <div className="hero-actions">
-                        <a className="hero-cta" href="#start">Start a private room <ArrowRight size={17} /></a>
-                        <a className="hero-secondary" href="#start">Enter a room</a>
+                        <a href="#start" className="primary-button">Start a private room <ArrowRight size={17} /></a>
+                        <a href="#how-it-works" className="secondary-link">See how it works <ArrowRight size={16} /></a>
                     </div>
-                    <div className="hero-proof"><LockKeyhole size={15} /><span>Encrypted on your device. Shared by invitation.</span></div>
+                    <div className="hero-proof">
+                        <span><ShieldCheck size={16} />Encrypted before sending</span>
+                        <span><Clock3 size={16} />Rooms from 5–60 minutes</span>
+                        <span><LockKeyhole size={16} />Room closes on its timer</span>
+                    </div>
                 </div>
 
-                <div className="hero-visual">
-                    <div className="preview-label">A ROOM, AT A GLANCE <span>ILLUSTRATIVE PREVIEW</span></div>
-                    <div className="preview-window" aria-label="Illustrative preview of the chat interface">
-                        <div className="preview-chrome"><i /><i /><i /><span>phantom · private room</span></div>
-                        <div className="preview-app">
-                            <aside className="preview-rooms">
-                                <b><span className="preview-mark">P</span> phantom.</b>
-                                <small>YOUR ROOM</small>
-                                <div className="preview-room-active"><span /> Private room</div>
-                                <div className="preview-user"><span>Y</span><div><b>Your name</b><small>In this room</small></div></div>
-                            </aside>
-                            <div className="preview-chat">
-                                <header><div><b>Private room</b><small><LockKeyhole size={11} /> Encrypted in this browser</small></div><span>15:00</span></header>
-                                <div className="preview-messages">
-                                    <div className="preview-date"><span>Today</span></div>
-                                    <div className="preview-message"><i>M</i><div><b>Morgan <small>10:42</small></b><p>Made it. Thanks for the invite.</p></div></div>
-                                    <div className="preview-message"><i>J</i><div><b>Jordan <small>10:43</small></b><p>Good to see you here.</p></div></div>
-                                    <div className="preview-message preview-own"><i>Y</i><div><b>You <small>10:44</small></b><p>Let’s get started.</p></div></div>
-                                </div>
-                                <div className="preview-composer"><span>Write a message…</span><b><ArrowRight size={13} /></b></div>
+                <section className="hero-visual" aria-labelledby="room-preview-title">
+                    <div className="room-preview-card">
+                        <div className="room-preview-heading">
+                            <span className="room-preview-label">Room setup</span>
+                            <span className="room-preview-status" role="status" aria-live="polite"><i /> {isSubmitting ? 'Creating room' : 'Ready to create'}</span>
+                        </div>
+                        <h2 id="room-preview-title">Your room, on your terms.</h2>
+                        <p className="room-preview-description">These settings are connected to the room form below.</p>
+
+                        <div className="room-preview-details">
+                            <div>
+                                <span>Room name</span>
+                                <strong>{roomName.trim() || 'Private room'}</strong>
+                            </div>
+                            <div>
+                                <span>Room duration</span>
+                                <strong>{selectedDuration}</strong>
                             </div>
                         </div>
+
+                        <div className="room-preview-durations" aria-label="Choose room duration">
+                            {DURATION_OPTIONS.map(option => (
+                                <button
+                                    type="button"
+                                    key={option.value}
+                                    aria-pressed={duration === option.value}
+                                    onClick={() => setDuration(option.value)}
+                                >
+                                    {option.label}
+                                </button>
+                            ))}
+                        </div>
+
+                        <div className="room-preview-note">
+                            <LockKeyhole size={16} />
+                            <span>The countdown starts after the room is created. The invite key stays in the link fragment.</span>
+                        </div>
+                        <a href="#start" className="room-preview-link">Set your name and create <ArrowRight size={16} /></a>
                     </div>
-                    <p className="preview-caption">A focused space for the conversation in front of you.</p>
-                </div>
+                </section>
             </section>
 
-            <section id="how-it-works" className="steps-section">
+            <section id="how-it-works" className="how-section">
                 <div className="section-heading">
-                    <p className="section-eyebrow">HOW IT WORKS</p>
-                    <h2>Private by design.<br />Simple by nature.</h2>
+                    <div>
+                        <span className="section-index">How it works</span>
+                        <h2>From invite to conversation.</h2>
+                    </div>
+                    <p>No account, contacts list, or public profile to set up.</p>
                 </div>
-                <div className="steps-timeline">
-                    {steps.map(({ number, title, description, icon: Icon }) => (
-                        <article className="step-item" key={number}>
-                            <div className="step-icon"><Icon size={22} strokeWidth={1.7} /></div>
-                            <p className="step-number">{number}</p>
-                            <h3>{title}</h3>
-                            <p>{description}</p>
-                        </article>
-                    ))}
-                </div>
+
+                <ol className="how-timeline">
+                    {STEPS.map(step => {
+                        return (
+                            <li key={step.number}>
+                                <span className="timeline-number">{step.number}</span>
+                                <h3>{step.title}</h3>
+                                <p>{step.description}</p>
+                            </li>
+                        );
+                    })}
+                </ol>
             </section>
 
             <section id="start" className="start-section">
                 <div className="section-heading start-heading">
-                    <p className="section-eyebrow">START A CONVERSATION</p>
-                    <h2>Make it a private room.</h2>
-                    <p>Choose a name, create a room, and share its invite with the people you trust.</p>
+                    <div>
+                        <span className="section-index">Create or join</span>
+                        <h2>Make it a private room.</h2>
+                    </div>
+                    <p>Choose a name, then create a timed room or open an invite.</p>
                 </div>
+
                 <div className="room-name-field">
-                    <label htmlFor="display-name">YOUR NAME</label>
+                    <label htmlFor="display-name">Your name</label>
                     <Input
                         id="display-name"
                         placeholder="What should we call you?"
@@ -232,12 +301,17 @@ export function HomeView({ onCreateRoom, onJoinRoom, autoJoinLink }: HomeViewPro
                         maxLength={32}
                         autoComplete="nickname"
                     />
+                    <p className="field-hint">Your name is only visible to people in the room.</p>
+                    {!nickname.trim() && <p className="form-guidance" role="status">Add your name to continue.</p>}
+                    <label htmlFor="room-name">Room name</label>
+                    <Input id="room-name" value={roomName} onChange={event => setRoomName(event.target.value)} maxLength={48} placeholder="Private room" />
                 </div>
+
                 <div className="room-actions">
                     <article className="room-action-card">
-                        <div className="card-heading"><div className="card-icon"><MessageCircle size={20} /></div><span>CREATE A ROOM</span></div>
-                        <h3>A room for your people.</h3>
-                        <p>Set how long it stays open. Anyone with the invite link can join and read messages.</p>
+                        <div className="card-topline"><span>01</span><span>Start something</span></div>
+                        <h3>Create a room</h3>
+                        <p>Set the pace. Share one private link. The room closes when its timer runs out.</p>
                         <div className="duration-control" aria-label="Room duration">
                             {DURATION_OPTIONS.map(option => (
                                 <button
@@ -245,19 +319,21 @@ export function HomeView({ onCreateRoom, onJoinRoom, autoJoinLink }: HomeViewPro
                                     key={option.value}
                                     aria-pressed={duration === option.value}
                                     onClick={() => setDuration(option.value)}
-                                >{option.label}</button>
+                                >
+                                    {option.label}
+                                </button>
                             ))}
                         </div>
-                        <Button className="room-submit" onClick={() => void handleCreateRoom()} disabled={isSubmitting || !nickname.trim()}>
-                            {isSubmitting ? 'Creating room…' : 'Create private room'} <ArrowRight size={17} />
-                        </Button>
-                        <p className="card-footnote"><Clock3 size={14} /> Expires after {DURATION_OPTIONS.find(item => item.value === duration)?.label}</p>
+                        <button type="button" className="room-submit" onClick={() => void handleCreateRoom()} disabled={isSubmitting || !nickname.trim()}>
+                            {isSubmitting ? 'Making your room…' : 'Create private room'} <ArrowRight size={17} />
+                        </button>
+                        <div className="card-footnote"><Clock3 size={14} />Expires after {DURATION_OPTIONS.find(item => item.value === duration)?.label}</div>
                     </article>
 
                     <article className="room-action-card">
-                        <div className="card-heading"><div className="card-icon"><Link2 size={20} /></div><span>JOIN A ROOM</span></div>
-                        <h3>You have an invite.</h3>
-                        <p>Paste the private invite you received. The link contains the key needed to decrypt messages.</p>
+                        <div className="card-topline"><span>02</span><span>You have an invite</span></div>
+                        <h3>Join a room</h3>
+                        <p>Paste the private invite you received. The room key stays with the people inside.</p>
                         <div className="invite-input-wrap">
                             <Link2 size={17} aria-hidden="true" />
                             <Input
@@ -268,20 +344,31 @@ export function HomeView({ onCreateRoom, onJoinRoom, autoJoinLink }: HomeViewPro
                                 autoComplete="url"
                                 inputMode="url"
                             />
+                            <button type="button" className="paste-invite" onClick={() => void pasteInvite()} aria-label="Paste invite from clipboard">
+                                <ClipboardPaste size={14} /> Paste
+                            </button>
                         </div>
-                        <Button variant="secondary" className="room-submit" onClick={() => void handleJoinRoom()} disabled={isSubmitting || !nickname.trim() || !joinLink.trim()}>
+                        <label className="field-label" htmlFor="room-code">Six-character room code</label>
+                        <Input id="room-code" className="room-code-field" aria-label="Six-character room code" aria-invalid={showJoinCodeError} aria-describedby={showJoinCodeError ? 'room-code-error' : undefined} placeholder="ABC234" value={joinCode} onChange={event => {
+                            const normalized = event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+                            setJoinCode(normalized);
+                            setJoinCodeTouched(normalized.length > 0 || joinCodeTouched);
+                        }} maxLength={6} autoComplete="one-time-code" />
+                        {showJoinCodeError && <p id="room-code-error" className="field-error" role="alert">Code is 6 characters.</p>}
+                        <button type="button" className="room-submit room-submit--secondary" onClick={() => void handleJoinRoom()} disabled={isSubmitting || !nickname.trim() || !joinLink.trim() || !joinCodeIsValid}>
                             {isSubmitting ? 'Joining room…' : 'Join conversation'} <ArrowRight size={17} />
-                        </Button>
-                        <p className="card-footnote"><ShieldCheck size={14} /> Treat invite links like private keys</p>
+                        </button>
+                        <div className="card-footnote"><Users size={14} />Invite link and room code are both required</div>
                     </article>
                 </div>
             </section>
 
-            <footer className="landing-footer">
-                <a className="brand-lockup" href="/" aria-label="Phantom home"><span className="brand-symbol">P</span><span>phantom<span className="brand-period">.</span></span></a>
-                <p>Less noise. More meaning.</p>
-                <div className="footer-trust"><span><Check size={13} /> No account</span><span><Check size={13} /> No tracking</span><span><LockKeyhole size={13} /> Browser-side encryption</span></div>
-            </footer>
+            <section id="privacy" className="privacy-strip">
+                <div><LockKeyhole size={18} /><span>The room key stays in the invite link and is not sent to the chat server.</span></div>
+                <a href="/privacy">Read how privacy works <ArrowUpRight size={15} /></a>
+            </section>
+
+            <SiteFooter />
         </main>
     );
 }

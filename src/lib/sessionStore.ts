@@ -3,6 +3,10 @@ export interface StoredSession {
   cryptoKey: CryptoKey;
   nickname: string;
   expiresAt: number;
+  capability: string;
+  roomName: string;
+  roomCode?: string;
+  isHost: boolean;
 }
 
 const DATABASE_NAME = 'phantom-chat-local';
